@@ -1,9 +1,23 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Redis } from "@upstash/redis";
 import type { BoardData, Task, TaskPriority, TaskStatus } from "./types";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const BOARD_FILE = path.join(DATA_DIR, "board.json");
+const REDIS_KEY = "tasktracker:board";
+
+function getRedisClient(): Redis | null {
+  const url =
+    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+  const token =
+    process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+
+  if (url && token) {
+    return new Redis({ url, token });
+  }
+  return null;
+}
 
 export function getLocalDateKey(date: Date = new Date()): string {
   const year = date.getFullYear();
@@ -58,6 +72,22 @@ function applyDailyRollover(board: BoardData): boolean {
 }
 
 export async function readBoard(): Promise<BoardData> {
+  const redis = getRedisClient();
+
+  if (redis) {
+    const existing = await redis.get<BoardData>(REDIS_KEY);
+    if (existing) {
+      if (applyDailyRollover(existing)) {
+        await redis.set(REDIS_KEY, existing);
+      }
+      return existing;
+    }
+    const initial = createInitialBoard();
+    await redis.set(REDIS_KEY, initial);
+    return initial;
+  }
+
+  // Local filesystem fallback for development
   await fs.mkdir(DATA_DIR, { recursive: true });
   try {
     const raw = await fs.readFile(BOARD_FILE, "utf-8");
@@ -74,6 +104,13 @@ export async function readBoard(): Promise<BoardData> {
 }
 
 export async function writeBoard(data: BoardData): Promise<void> {
+  const redis = getRedisClient();
+
+  if (redis) {
+    await redis.set(REDIS_KEY, data);
+    return;
+  }
+
   await fs.mkdir(DATA_DIR, { recursive: true });
   const tmpFile = `${BOARD_FILE}.tmp`;
   await fs.writeFile(tmpFile, JSON.stringify(data, null, 2), "utf-8");
